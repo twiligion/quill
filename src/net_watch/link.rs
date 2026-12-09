@@ -21,11 +21,35 @@ pub(super) struct Link {
 pub(super) enum Gateway {
     #[default]
     None,
+    // The linux, macOS and Windows parsers construct these variants and
+    // `new` below; the fallback backend the remaining platforms (FreeBSD
+    // among them) run never does, so there they are dead code.
+    #[cfg_attr(
+        not(any(target_os = "linux", target_os = "macos", windows)),
+        expect(
+            dead_code,
+            reason = "only the linux, macOS and Windows backends construct a gateway"
+        )
+    )]
     Unresolved(IpAddr),
+    #[cfg_attr(
+        not(any(target_os = "linux", target_os = "macos", windows)),
+        expect(
+            dead_code,
+            reason = "only the linux, macOS and Windows backends construct a gateway"
+        )
+    )]
     Resolved(IpAddr, [u8; 6]),
 }
 
 impl Gateway {
+    #[cfg_attr(
+        not(any(target_os = "linux", target_os = "macos", windows)),
+        expect(
+            dead_code,
+            reason = "only the linux, macOS and Windows backends construct a gateway"
+        )
+    )]
     pub(super) fn new(ip: Option<IpAddr>, hardware: Option<[u8; 6]>) -> Self {
         match (ip, hardware) {
             (Some(ip), Some(hardware)) => Self::Resolved(ip, hardware),
@@ -443,7 +467,7 @@ mod backend {
 
 #[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
 mod backend {
-    use super::{Gateway, Link};
+    use super::Link;
     use std::net::IpAddr;
 
     pub(super) fn of(_local: IpAddr, _to: IpAddr) -> Link {
