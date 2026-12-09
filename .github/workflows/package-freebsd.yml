@@ -1,0 +1,108 @@
+# Reusable: builds the UI for FreeBSD and assembles the FreeBSD package
+# (docs/decisions/freebsd-ci.md). The FreeBSD analogue of package-linux.yml,
+# one slice thinner: no call-library, FFmpeg or web-view helper job — those
+# are not built on FreeBSD yet, and the package says so in its README.
+# release.yml does not call this workflow yet; ci.yml calls it on pushes to
+# main, and workflow_dispatch covers test runs from a branch.
+name: package-freebsd
+
+on:
+  workflow_call:
+    inputs:
+      version:
+        description: 'Release version (the date, YYYY.M.D) stamped into the binary; empty for CI builds'
+        type: string
+        default: ''
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Release version (the date, YYYY.M.D) stamped into the binary; empty for CI builds'
+        type: string
+        default: ''
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: 1
+  QUILL_RELEASE_VERSION: ${{ inputs.version }}
+
+jobs:
+  freebsd-package:
+    name: freebsd-package
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@v7
+
+      # The workspace rsyncs into the VM and rsyncs back after the run (the
+      # action's default copyback) — that return trip is how the package
+      # reaches the runner for the upload step below. The build keeps its
+      # target/ in the VM's home (CARGO_TARGET_DIR in the run script), so the
+      # copyback carries only dist/, not a multi-gigabyte release tree.
+      - name: FreeBSD 15.1 VM
+        uses: vmactions/freebsd-vm@v1
+        with:
+          release: "15.1"
+          arch: x86_64
+          sync: rsync
+          mem: 8192
+          envs: "CARGO_TERM_COLOR RUST_BACKTRACE QUILL_RELEASE_VERSION"
+          cache-after-prepare: true
+          # Separate snapshot from the freebsd check workflow's VM: the
+          # package VM installs more packages (bash, patchelf, tdlib) and
+          # pins pkg to the latest repo.
+          cache-after-prepare-key-suffix: package-${{ hashFiles('.github/workflows/package-freebsd.yml') }}
+          # pkgconf: alsa-sys's pkg-config probe; alsa-lib and libxkbcommon:
+          # build-time links (cpal's ALSA backend, the xkbcommon crate);
+          # patchelf: the $ORIGIN RUNPATHs the relocatable package needs;
+          # bash: the package script. tdlib provides libtdjson.so — pkg's
+          # tdlib on FreeBSD:15:latest is exactly the version src/pins.rs
+          # pins (quarterly lags behind, so the VM reads the latest repo).
+          # No GTK and no WebKitGTK: the tray is ksni and the web view
+          # helper is not built on FreeBSD (docs/decisions/freebsd-ci.md).
+          prepare: |
+            mkdir -p /usr/local/etc/pkg/repos
+            printf 'FreeBSD: { url: "pkg+https://pkg.freebsd.org/${ABI}/latest" }\n' > /usr/local/etc/pkg/repos/FreeBSD.conf
+            pkg update
+            pkg install -y bash curl pkgconf alsa-lib libxkbcommon patchelf tdlib
+            # rustup, not pkg's rust: rust-version = "1.100" in Cargo.toml
+            # refuses older rustc. Components are added here, not lazily on
+            # the first cargo call, so the snapshot contains them.
+            curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs \
+              | sh -s -- -y --profile minimal --default-toolchain 1.100.1
+            . "$HOME/.cargo/env"
+            rustup component add rustfmt clippy
+            rustc --version
+          # One VM step, `set -e` (sh does not stop on its own). No
+          # incremental compilation: the target/ stays in a throwaway VM.
+          run: |
+            set -e
+            . "$HOME/.cargo/env"
+            export CARGO_TERM_COLOR=always
+            export RUST_BACKTRACE=1
+            export CARGO_INCREMENTAL=0
+            # Outside the workspace: the copyback after this step then
+            # returns only dist/ (the package), not the whole target/.
+            export CARGO_TARGET_DIR="$HOME/target"
+            cargo build --release --features ui --locked
+            bash scripts/freebsd-package.sh
+            # Run from the package (no env vars): the RUNPATHs must find
+            # tdjson and the pkg libraries inside lib/ on their own.
+            test "$(dist/freebsd/quill-freebsd-x86_64/quill --build-info)" = ui
+            test "$(dist/freebsd/quill-freebsd-x86_64/quill --release-asset-name)" = quill-freebsd-x86_64
+            env -u QUILL_TDJSON_PATH dist/freebsd/quill-freebsd-x86_64/quill --version
+            # Smoke the extracted tarball and the installer.
+            mkdir -p "$HOME/extract"
+            tar -C "$HOME/extract" -xzf dist/freebsd/quill-freebsd-x86_64-bundle.tar.gz
+            bash "$HOME/extract/quill-freebsd-x86_64/install.sh" "$HOME/prefix"
+            "$HOME/prefix/bin/quill" --version
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: quill-freebsd-x86_64-bundle
+          path: |
+            dist/freebsd/quill-freebsd-x86_64-bundle.tar.gz
+            dist/freebsd/quill-freebsd-x86_64-bundle.tar.gz.sha256
+          if-no-files-found: error

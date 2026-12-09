@@ -40,6 +40,28 @@ The `linux-fmt-clippy-test` job does not build `--features ui`; the separate
 `linux-package` job does (see below), with the full apt list in
 `.github/workflows/ci.yml`.
 
+## System dependencies (FreeBSD)
+
+`cargo build --features ui` on FreeBSD needs no GTK: `tray-icon` is
+macOS/Windows only (the tray is ksni), and nothing else in the UI tree
+links it. CI installs four packages
+(`.github/workflows/freebsd.yml`, docs/decisions/freebsd-ci.md):
+
+```bash
+pkg install -y pkgconf alsa-lib libxkbcommon
+```
+
+`alsa-lib` (ALSA) is for call sounds and voice-note recording: `rodio`/
+`cpal` link `alsa-sys` on FreeBSD too, located through `pkgconf`.
+`libxkbcommon` is linked by the xkbcommon crate (`#[link(name =
+"xkbcommon")]`), even for `cargo check`. The C compiler comes with the
+base system; rustup provides the pinned toolchain (pkg's `rust` package
+tracks the release, not Quill's MSRV).
+
+## FreeBSD package
+
+`bash scripts/freebsd-package.sh` (after `cargo build --release --features ui`, with `pkg install -y bash patchelf tdlib alsa-lib libxkbcommon` and pkg pointed at `FreeBSD:15:latest`) writes `dist/freebsd/quill-freebsd-<arch>/` and `quill-freebsd-<arch>-bundle.tar.gz` (+ `.sha256`): the binary plus `lib/` (libtdjson.so from the pkg — on FreeBSD:15:latest it is the version `src/pins.rs` pins — and every other `/usr/local` library the binary or tdjson needs, such as ALSA and libxkbcommon; base-system libraries are not copied), the desktop entry, icons, `install.sh` (the Linux installer reused), licenses and a README. RUNPATH `$ORIGIN/lib`/`$ORIGIN` makes the directory relocatable. The call library, FFmpeg/libquillvideo and the mini-app helper are not shipped on FreeBSD yet — the package's README says so. The CI `freebsd-package` job runs all of this in the 15.1 VM on pushes to main and uploads the bundle; details and follow-ups: `docs/decisions/freebsd-ci.md`.
+
 ## Tests (Linux CI)
 
 ```bash

@@ -328,6 +328,14 @@ jobs:
     if: github.event_name == 'push'
     uses: ./.github/workflows/package-linux.yml
 
+  # The FreeBSD package builds on the same pushes as the Linux one, in the
+  # 15.1 VM (docs/decisions/freebsd-ci.md). Pull requests run only the
+  # freebsd check workflow.
+  freebsd-package:
+    name: freebsd-package
+    if: github.event_name == 'push'
+    uses: ./.github/workflows/package-freebsd.yml
+
   # Every PR compiles the Windows build, so Windows-only code (the vendored
   # GPUI platform under third_party/gpui-pre-windows, cfg(windows) code in
   # src) can't break unseen until a push to main.
