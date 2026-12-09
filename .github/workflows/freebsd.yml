@@ -1,0 +1,105 @@
+# FreeBSD CI on a real FreeBSD 15.1 VM (docs/decisions/freebsd-ci.md).
+# GitHub hosts no FreeBSD runner, so vmactions/freebsd-vm boots the official
+# 15.1 image under QEMU on the hosted Ubuntu runner and rsyncs the checkout
+# into it. Quill's FreeBSD support is real code — gpui-pre-linux ships Linux
+# and FreeBSD from one crate, the tray is ksni over D-Bus, net_watch has a
+# compiled any of it until now — `cfg(target_os = "freebsd")` gates two
+# dozen files across src and the vendored platform crates. Not a required
+# check: every run boots a VM and compiles the tree from scratch, slower
+# than the hosted jobs.
+name: freebsd
+
+on:
+  push:
+    branches: [main, "cursor/**"]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: freebsd-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: 1
+
+jobs:
+  freebsd:
+    name: freebsd-15.1
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@v7
+
+      # rsync (the default here) copies the checkout into the VM once;
+      # copyback stays off so the target/ tree the build writes inside the VM
+      # never rsyncs back to the runner. The package list and the rustup call
+      # live in `prepare`, and cache-after-prepare snapshots the VM after it:
+      # later runs restore that snapshot, keyed on this file's hash, and skip
+      # straight to `run`.
+      - name: FreeBSD 15.1 VM
+        uses: vmactions/freebsd-vm@v1
+        with:
+          release: "15.1"
+          arch: x86_64
+          sync: rsync
+          copyback: false
+          mem: 8192
+          envs: "CARGO_TERM_COLOR RUST_BACKTRACE"
+          cache-after-prepare: true
+          cache-after-prepare-key-suffix: ${{ hashFiles('.github/workflows/freebsd.yml') }}
+          # pkgconf: alsa-sys finds libasound through pkg-config. alsa-lib:
+          # cpal's ALSA backend (call audio, voice notes) links it at build
+          # time on FreeBSD too — cpal 0.18's dependency gate lists FreeBSD
+          # next to Linux, DragonFly and NetBSD. libxkbcommon: the xkbcommon
+          # crate's `#[link(name = "xkbcommon")]` needs the library even for
+          # cargo check. No GTK and no WebKitGTK: tray-icon is macOS/Windows
+          # only (the tray is ksni here), quill-webview's webkit2gtk dep is
+          # cfg(linux), and wgpu loads Vulkan at run time, so nothing in
+          # these builds links it.
+          prepare: |
+            pkg update
+            pkg install -y curl pkgconf alsa-lib libxkbcommon
+            # rustup, not pkg's rust: rust-version = "1.100" in Cargo.toml
+            # refuses older rustc, and rust-toolchain.toml then keeps rustup
+            # on 1.100.1. Components are added here, not lazily on the first
+            # cargo call, so the snapshot actually contains them.
+            curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs \
+              | sh -s -- -y --profile minimal --default-toolchain 1.100.1
+            . "$HOME/.cargo/env"
+            rustup component add rustfmt clippy
+            rustc --version
+          # One VM step: every extra freebsd-shell step would rsync the
+          # workspace again. `set -e` because sh does not stop on its own.
+          run: |
+            set -e
+            . "$HOME/.cargo/env"
+            export CARGO_TERM_COLOR=always
+            export RUST_BACKTRACE=1
+            # No incremental compilation in CI: the target/ stays inside a
+            # throwaway VM, so the extra .d files and object copies only
+            # cost disk and time.
+            export CARGO_INCREMENTAL=0
+            # The core gate, the same one the Linux job runs (fmt, clippy
+            # with the workspace panic lints, the core test suite). The
+            # netlink watcher tests are cfg(linux) and the Windows ones
+            # cfg(windows); on FreeBSD the suite runs what the platform has.
+            cargo fmt --all -- --check
+            cargo clippy --no-default-features --all-targets --locked -- -D warnings
+            cargo test --no-default-features --locked
+            # Right-to-left text on this OS's text engine and the input
+            # engine's own suite, unfiltered, like every OS job
+            # (docs/decisions/rtl-sweep.md).
+            cargo test -p quill-text-conformance --locked
+            cargo test -p gpui-base --features test-support --lib --locked
+            # The UI tree compiles for FreeBSD: gpui-pre-linux's wayland and
+            # x11 backends, the widget runtime's C++, the ksni tray, the
+            # D-Bus services. The UI tests stay on the Linux job — this VM
+            # has no display and no Vulkan device to make them meaningful
+            # (the Linux ones run against GPUI's headless test platform
+            # with the packages the binary links; the launch smoke needs
+            # a real renderer).
+            cargo check --features demo-capture --all-targets --locked

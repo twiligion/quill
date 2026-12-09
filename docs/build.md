@@ -40,6 +40,24 @@ The `linux-fmt-clippy-test` job does not build `--features ui`; the separate
 `linux-package` job does (see below), with the full apt list in
 `.github/workflows/ci.yml`.
 
+## System dependencies (FreeBSD)
+
+`cargo build --features ui` on FreeBSD needs no GTK: `tray-icon` is
+macOS/Windows only (the tray is ksni), and nothing else in the UI tree
+links it. CI installs four packages
+(`.github/workflows/freebsd.yml`, docs/decisions/freebsd-ci.md):
+
+```bash
+pkg install -y pkgconf alsa-lib libxkbcommon
+```
+
+`alsa-lib` (ALSA) is for call sounds and voice-note recording: `rodio`/
+`cpal` link `alsa-sys` on FreeBSD too, located through `pkgconf`.
+`libxkbcommon` is linked by the xkbcommon crate (`#[link(name =
+"xkbcommon")]`), even for `cargo check`. The C compiler comes with the
+base system; rustup provides the pinned toolchain (pkg's `rust` package
+tracks the release, not Quill's MSRV).
+
 ## Tests (Linux CI)
 
 ```bash
