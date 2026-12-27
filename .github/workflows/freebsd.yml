@@ -44,7 +44,9 @@ permissions:
   contents: write
 
 concurrency:
-  group: freebsd-${{ inputs.tag || 'nightly' }}
+  # tag-synced builds must not cancel each other: the group has to
+  # distinguish them, inputs.tag is empty for API/sync dispatches
+  group: freebsd-${{ inputs.tag || inputs.upstream_ref || 'nightly' }}
   cancel-in-progress: true
 
 jobs:
