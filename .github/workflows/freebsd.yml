@@ -192,6 +192,16 @@ jobs:
                 echo "error: ffmpeg host patch did not apply" >&2; return 1; }
               grep -n "gmake -j" scripts/build-ffmpeg.sh || {
                 echo "error: gmake patch did not apply" >&2; return 1; }
+              # tdjson must link the PORTS openssl (/usr/local), not the base
+              # system one: base sonames (libssl.so.17 on 15.x) differ between
+              # FreeBSD major versions, so a VM-built tdjson fails to dlopen
+              # on 13/14. Ports soname is stable across releases and openssl
+              # is already a declared runtime dep; the resolved libs are
+              # bundled into lib/ below as private copies besides.
+              perl -pi -e "s/^EXTRA_CMAKE=\(\)\$/  EXTRA_CMAKE+=('-DOPENSSL_ROOT_DIR=\\/usr\\/local')/" \
+                scripts/build-tdlib.sh
+              grep -n "OPENSSL_ROOT_DIR" scripts/build-tdlib.sh || {
+                echo "error: tdlib openssl patch did not apply" >&2; return 1; }
               # meson on FreeBSD installs dav1d's .pc into libdata/pkgconfig,
               # not lib/pkgconfig; exporting it up front works because the
               # script prepends its own dav1d path while keeping ours.
@@ -281,6 +291,12 @@ jobs:
               } > "$STAGE/usr/local/bin/quill"
               chmod 755 "$STAGE/usr/local/bin/quill"
               install -m 755 "$(readlink -f native/prefix/lib/libtdjson.so)" "$STAGE/usr/local/libexec/quill/lib/libtdjson.so"
+              # Private copies of the ports-openssl libs tdjson links: found
+              # via its $ORIGIN RUNPATH, no conflict with an installed openssl.
+              for ossl in /usr/local/lib/libssl.so.* /usr/local/lib/libcrypto.so.*; do
+                [ -f "$ossl" ] || continue
+                install -m 755 "$(readlink -f "$ossl")" "$STAGE/usr/local/libexec/quill/lib/$(basename "$ossl")"
+              done
               install -m 755 "$(readlink -f "$FFMPEG/lib/libquillvideo.so")" "$STAGE/usr/local/libexec/quill/lib/libquillvideo.so"
               # POSIX sh (usesh: true): no brace expansion, spell the globs out
               for lib in "$FFMPEG"/lib/libavcodec.so.* "$FFMPEG"/lib/libavformat.so.* \
@@ -375,6 +391,10 @@ jobs:
               mkdir -p "$PKGDIR/lib" "$PKGDIR/share/applications" "$PKGDIR/share/icons"
               install -m 755 "$BIN" "$PKGDIR/quill"
               install -m 755 "$(readlink -f native/prefix/lib/libtdjson.so)" "$PKGDIR/lib/libtdjson.so"
+              for ossl in /usr/local/lib/libssl.so.* /usr/local/lib/libcrypto.so.*; do
+                [ -f "$ossl" ] || continue
+                install -m 755 "$(readlink -f "$ossl")" "$PKGDIR/lib/$(basename "$ossl")"
+              done
               install -m 755 "$(readlink -f "$FFMPEG/lib/libquillvideo.so")" "$PKGDIR/lib/libquillvideo.so"
               # POSIX sh (usesh: true): no brace expansion, spell the globs out
               for lib in "$FFMPEG"/lib/libavcodec.so.* "$FFMPEG"/lib/libavformat.so.* \
