@@ -144,6 +144,7 @@ jobs:
             # and ALWAYS exits 0, so vmactions syncs the workspace back and the
             # cache/save steps below run even for failed builds. The fail-check
             # step then turns the .ci-failed marker into the job's real failure.
+            export LC_ALL=C
             UPSTREAM_REF="${{ inputs.upstream_ref }}"
             WORK="$(pwd)"
             VM_RC=0
@@ -252,6 +253,12 @@ jobs:
                   [0-9]*.[0-9]*.[0-9]*) export QUILL_RELEASE_VERSION="$V" ;;
                 esac
               fi
+              # Bake Telegram app credentials into the release binary the
+              # upstream-supported way (src/credentials.rs option_env!): the
+              # public api_id/api_hash pair of the official Telegram Desktop
+              # Snap build, also used by the Termux and NixOS package builds.
+              export QUILL_BUILD_TELEGRAM_API_ID=611335
+              export QUILL_BUILD_TELEGRAM_API_HASH=d524b414d21f4d37f08684c1df41ac9c
               if cargo build --release --features ui --locked -j 2; then
                 echo "BUILD OK"
               else
@@ -263,6 +270,7 @@ jobs:
               ls -lh "$BIN"
               "$BIN" --version
               test "$("$BIN" --build-info)" = ui
+              test "$("$BIN" --embedded-credentials)" = embedded
 
               # --- Package 1: FreeBSD .pkg (binary + libs + .desktop + icons) ---
               VERSION="${QUILL_RELEASE_VERSION:-0.1.0}"
@@ -289,6 +297,7 @@ jobs:
               install -m 755 "$BIN" "$STAGE/usr/local/libexec/quill/quill"
               {
                 echo '#!/bin/sh'
+                echo 'export QUILL_TDJSON_PATH=/usr/local/libexec/quill/lib/libtdjson.so'
                 echo 'exec /usr/local/libexec/quill/quill "$@"'
               } > "$STAGE/usr/local/bin/quill"
               chmod 755 "$STAGE/usr/local/bin/quill"
@@ -375,6 +384,8 @@ jobs:
               pkg info -x quill
               /usr/local/bin/quill --version
               test "$(/usr/local/bin/quill --build-info)" = ui
+              test "$(/usr/local/bin/quill --embedded-credentials)" = embedded
+              grep -q QUILL_TDJSON_PATH /usr/local/bin/quill
               test "$(/usr/local/libexec/quill/quill --build-info)" = ui
               readelf -d /usr/local/libexec/quill/quill | grep -F 'RPATH.*$ORIGIN/lib' >/dev/null 2>&1 || \
                 readelf -d /usr/local/libexec/quill/quill | grep -F 'RUNPATH' || true
@@ -428,8 +439,12 @@ jobs:
               install -m 644 scripts/linux-package-README.txt "$PKGDIR/README.txt"
               install -m 644 LICENSE "$PKGDIR/LICENSE"
               install -m 644 THIRD_PARTY.md "$PKGDIR/THIRD_PARTY.md"
-              tar -czf "release-assets/${ASSET}-bundle.tar.gz" -C dist quill-freebsd-x86_64
-              ( cd release-assets && sha256sum "${ASSET}-bundle.tar.gz" "${ASSET}.pkg" > SHA256SUMS.txt )
+              TMP_CPIO="$WORK/$ASSET-bundle.cpio"
+              rm -f "$TMP_CPIO"
+              (cd dist && find "quill-freebsd-x86_64" -print0) | sort -z | cpio -o -0 -H crc --quiet > "$TMP_CPIO"
+              test -s "$TMP_CPIO"
+              zstd -T0 -19 --rm -o "release-assets/${ASSET}-bundle.cpio.zst" "$TMP_CPIO"
+              ( cd release-assets && sha256sum "${ASSET}-bundle.cpio.zst" "${ASSET}.pkg" > SHA256SUMS.txt )
               ls -lh release-assets
               rm -rf "$CI/target/release/incremental" 2>/dev/null || true
               du -sh "$CI" native/prefix vendor/ffmpeg/prefix
@@ -517,11 +532,6 @@ jobs:
           libxkbcommon libxcb libX11 fontconfig freetype2`); a Vulkan-capable
           GPU driver is needed for the UI. Voice/video calls and mini apps are
           not included in this FreeBSD build.
-
-          **Install (tarball):**
-          `tar -xzf quill-*-bundle.tar.gz && ./quill-freebsd-x86_64/quill`
-          (or `./install.sh` inside — installs to `~/.local`; `lib/` beside the
-          executable holds tdjson, the FFmpeg libraries and libquillvideo)
 
           Verify with `SHA256SUMS.txt`.
           EOF
