@@ -1,0 +1,547 @@
+# FreeBSD build & release for Quill (fork-only workflow)
+#
+# GitHub Actions has no native FreeBSD runners, so the build runs inside a real
+# FreeBSD VM via vmactions/freebsd-vm. Artifacts land in the workspace through
+# the vm sync mechanism, then get uploaded and attached to a GitHub release.
+#
+# Quill already carries FreeBSD cfg gates (ksni tray, FileSecretStore, BSD
+# cpal/alsa, vendored GPUI with a freebsd-ready linux backend), so the port
+# patches here are small: only scripts/build-ffmpeg.sh needs a host tweak.
+#
+# Caching (to keep Azure runner time sane):
+#  * cache-after-prepare: the VM image with all pkg dependencies is cached,
+#    so later runs skip `prepare` entirely (key covers the prepare script text).
+#  * caches for the cargo toolchain/registry, the cargo target, TDLib
+#    (native/prefix) and FFmpeg (vendor/ffmpeg/prefix) live in the workspace,
+#    are synced into the VM and restored with actions/cache/restore@v4.
+#  * failure-proof saves: the VM run block always exits 0 (a failed build
+#    writes a .ci-failed marker instead), the workspace syncs back, and the
+#    explicit actions/cache/save@v4 steps run even then; a check step after
+#    the saves turns the marker into the job's real failure. Cargo keys carry
+#    github.run_id with a prefix restore-keys fallback, so every run refreshes
+#    the incremental state instead of colliding with the previous one.
+
+name: FreeBSD build
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag (empty = rolling freebsd-nightly)"
+        required: false
+        default: ""
+      upstream_ref:
+        description: "Build this upstream (shinycake/quill) git ref instead of this repo"
+        required: false
+        default: ""
+  push:
+    branches: [main, freebsd-build]
+    paths-ignore:
+      - "docs/**"
+      - "**.md"
+
+permissions:
+  contents: write
+
+concurrency:
+  group: freebsd-${{ inputs.tag || 'nightly' }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    name: Build on FreeBSD
+    runs-on: ubuntu-latest
+    timeout-minutes: 300
+    steps:
+      # Tag-synced build: the source comes from the upstream repository at the
+      # given ref (this workflow only lives on the fork, the code does not).
+      - name: Check out upstream ref (tag-synced build)
+        if: inputs.upstream_ref != ''
+        uses: actions/checkout@v4
+        with:
+          repository: shinycake/quill
+          ref: ${{ inputs.upstream_ref }}
+          persist-credentials: false
+
+      - name: Check out this repo (rolling nightly)
+        if: inputs.upstream_ref == ''
+        uses: actions/checkout@v4
+
+      # restore-only (actions/cache/restore@v4): saving happens explicitly
+      # after the VM step, so caches persist even for failed builds.
+      - name: Restore cargo toolchain + registry cache
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            .ci-cache/rustup-home
+            .ci-cache/cargo-home
+          key: freebsd-cargo-toolchain-v1-${{ github.run_id }}
+          restore-keys: |
+            freebsd-cargo-toolchain-v1-
+
+      - name: Restore cargo build target cache
+        uses: actions/cache/restore@v4
+        with:
+          path: .ci-cache/target
+          key: freebsd-cargo-target-v1-${{ github.run_id }}
+          restore-keys: |
+            freebsd-cargo-target-v1-
+
+      - name: Restore TDLib build
+        uses: actions/cache/restore@v4
+        with:
+          path: native/prefix
+          key: freebsd-tdlib-v1-${{ hashFiles('src/pins.rs', 'scripts/build-tdlib.sh') }}
+
+      - name: Restore FFmpeg build
+        uses: actions/cache/restore@v4
+        with:
+          path: vendor/ffmpeg/prefix
+          key: freebsd-ffmpeg-v1-${{ hashFiles('scripts/build-ffmpeg.sh', 'scripts/dav1d.sh') }}
+
+      - name: Build in FreeBSD 15.2 VM
+        uses: vmactions/freebsd-vm@v1
+        # The run block always exits 0 (failure -> .ci-failed marker), so this
+        # step failing would mean VM infrastructure trouble; continue so the
+        # cache saves still run and the check step reports the real failure.
+        continue-on-error: true
+        with:
+          release: "15.2"
+          usesh: true
+          mem: 8192
+          # Cache the prepared VM image (all pkg deps installed) so later runs
+          # skip prepare. Suffix bump forces a refresh after changing prepare.
+          cache-after-prepare: true
+          cache-after-prepare-key-suffix: "quill-pkgs-v3"
+          prepare: |
+            pkg update -q
+            # llvm19 provides libclang.so (bindgen-sys crates); gcc is what
+            # ffmpeg's configure and the quillvideo shim build invoke by name
+            # (the base compiler is clang, there is no gcc); alsa-lib and
+            # pulseaudio feed cpal/rodio and the FFmpeg audio indevs; wayland
+            # + xkbcommon + xcb + vulkan-loader cover the GPUI Linux backend
+            # quill uses on FreeBSD; openssl is what TDLib links.
+            pkg install -y cmake ninja pkgconf git curl bash nasm gperf meson \
+              patchelf llvm19 gcc gmake alsa-lib pulseaudio dbus openssl \
+              wayland libxkbcommon libxcb libX11 libXrandr libXi libXcursor \
+              fontconfig freetype2 vulkan-loader || \
+            pkg install -y cmake ninja pkgconf git curl bash nasm gperf meson \
+              patchelf llvm18 gcc gmake alsa-lib pulseaudio dbus openssl \
+              wayland libxkbcommon libxcb libX11 libXrandr libXi libXcursor \
+              fontconfig freetype2 vulkan-loader
+            # 16 GiB swap on the VM disk: fat rustc codegen, TDLib's LTO link
+            # and the final thin-LTO link need far more than the 8 GiB of RAM.
+            if [ ! -f /swapfile ]; then
+              dd if=/dev/zero of=/swapfile bs=1m count=16384
+              chmod 0600 /swapfile
+            fi
+            swapon /swapfile 2>/dev/null || true
+          run: |
+            # The body runs in a function with its own set -eu: the first failing
+            # command aborts the function, while the top level (set +e) keeps going
+            # and ALWAYS exits 0, so vmactions syncs the workspace back and the
+            # cache/save steps below run even for failed builds. The fail-check
+            # step then turns the .ci-failed marker into the job's real failure.
+            UPSTREAM_REF="${{ inputs.upstream_ref }}"
+            WORK="$(pwd)"
+            VM_RC=0
+            set +e
+            build_all() {
+              set -eu
+              set -eu
+              # UPSTREAM_REF (sync workflow passes the upstream tag; empty = nightly)
+              # comes from the wrapper preamble below, same shell.
+              # CI cache lives inside the workspace: rsynced into the VM by the
+              # vmactions sync, saved/loaded on the host by actions/cache.
+              WORK="$(pwd)"
+              CI="$WORK/.ci-cache"
+              export RUSTUP_HOME="$CI/rustup-home"
+              export CARGO_HOME="$CI/cargo-home"
+              export CARGO_TARGET_DIR="$CI/target"
+              export PATH="$CARGO_HOME/bin:$PATH"
+              # Toolchain (rustup on FreeBSD: x86_64-unknown-freebsd tier-2 host
+              # tools). Skipped entirely on cache hits.
+              if ! command -v cargo >/dev/null 2>&1 || ! cargo --version >/dev/null 2>&1; then
+                curl -fsSL https://sh.rustup.rs | RUSTUP_HOME="$RUSTUP_HOME" CARGO_HOME="$CARGO_HOME" \
+                  sh -s -- -y --profile minimal --default-toolchain 1.100.1
+              fi
+              rustc --version
+              cargo --version
+
+              cd "$GITHUB_WORKSPACE" 2>/dev/null || cd "$WORK"
+              pwd
+              ls
+              rm -f "$WORK/.ci-failed"
+
+              # --- FreeBSD adaptation patches (perl lives in the FreeBSD base) --
+              # scripts/build-ffmpeg.sh only knows Linux/macOS/MinGW hosts; route
+              # FreeBSD through the linux flavor and drop the Linux-only v4l2
+              # capture indev (no linux/videodev2.h here). alsa + libpulse are
+              # installed, so the audio indevs stay.
+              perl -pi -e 's/^  Linux\) OS=linux ;;$/  Linux) OS=linux ;;\n  FreeBSD) OS=linux ;;/' \
+                scripts/build-ffmpeg.sh
+              perl -pi -e 's/--enable-indev=v4l2,alsa,pulse/--enable-indev=alsa,pulse/' \
+                scripts/build-ffmpeg.sh
+              # base make on FreeBSD is bmake, which cannot parse ffmpeg's
+              # config.mak (ifndef/ifeq); the script's build step needs gmake.
+              perl -pi -e 's/^  make -j"\$JOBS"$/  gmake -j"\$JOBS"/' \
+                scripts/build-ffmpeg.sh
+              perl -pi -e 's/^  make install$/  gmake install/' \
+                scripts/build-ffmpeg.sh
+              grep -n "FreeBSD) OS=linux" scripts/build-ffmpeg.sh || {
+                echo "error: ffmpeg host patch did not apply" >&2; return 1; }
+              grep -n "gmake -j" scripts/build-ffmpeg.sh || {
+                echo "error: gmake patch did not apply" >&2; return 1; }
+              # meson on FreeBSD installs dav1d's .pc into libdata/pkgconfig,
+              # not lib/pkgconfig; exporting it up front works because the
+              # script prepends its own dav1d path while keeping ours.
+              export PKG_CONFIG_PATH="$PWD/vendor/ffmpeg/dav1d-prefix/libdata/pkgconfig${PKG_CONFIG_PATH:+:$PKG_CONFIG_PATH}"
+
+              # --- Native dependency 1: pinned TDLib (libtdjson.so) -------------
+              # Cached in native/prefix; the source clone lives outside the cache
+              # and is re-fetched cheaply when absent.
+              if [ ! -f native/prefix/lib/libtdjson.so ]; then
+                TDLIB_BUILD_TARGET="tdjson tdjson_static" JOBS=3 \
+                  CMAKE_BUILD_PARALLEL_LEVEL=3 bash scripts/build-tdlib.sh
+                find native/prefix -type f -name '*.a' -delete
+              else
+                echo "TDLib cache hit, skipping build"
+              fi
+              ls -lh native/prefix/lib/
+
+              # --- Native dependency 2: pinned FFmpeg + dav1d + quillvideo ------
+              if [ ! -f vendor/ffmpeg/prefix/lib/libquillvideo.so ]; then
+                JOBS=3 bash scripts/build-ffmpeg.sh
+              else
+                echo "FFmpeg cache hit, skipping build"
+              fi
+              ls -lh vendor/ffmpeg/prefix/lib/ vendor/ffmpeg/prefix/bin/
+
+              # --- Build the UI binary ------------------------------------------
+              # bindgen-sys crates need libclang (llvm19/llvm18).
+              LIBCLANG_DIR=$(find /usr/local -name 'libclang.so.*' 2>/dev/null | head -1 | xargs dirname 2>/dev/null || true)
+              if [ -n "$LIBCLANG_DIR" ]; then
+                echo "LIBCLANG_PATH=$LIBCLANG_DIR"
+                export LIBCLANG_PATH="$LIBCLANG_DIR"
+              else
+                echo "WARNING: libclang.so.* not found under /usr/local" >&2
+              fi
+              # Keep cmake-based build scripts from OOMing the VM.
+              export CMAKE_BUILD_PARALLEL_LEVEL=2
+              # Release profile ships codegen-units=1; that OOMs the VM at the
+              # final thin-LTO link. Thin LTO with wider CGUs keeps cross-crate
+              # inlining while fitting in RAM + swap.
+              export CARGO_PROFILE_RELEASE_LTO=thin
+              export CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16
+              # Tag builds stamp the release date into the binary (src/version.rs).
+              if [ -n "$UPSTREAM_REF" ]; then
+                V="${UPSTREAM_REF#v}"
+                case "$V" in
+                  [0-9]*.[0-9]*.[0-9]*) export QUILL_RELEASE_VERSION="$V" ;;
+                esac
+              fi
+              if cargo build --release --features ui --locked -j 2; then
+                echo "BUILD OK"
+              else
+                echo "=== BUILD FAILED: last dmesg (OOM diagnostics) ==="
+                dmesg | tail -60 || true
+                return 1
+              fi
+              BIN="$CARGO_TARGET_DIR/release/quill"
+              ls -lh "$BIN"
+              "$BIN" --version
+              test "$("$BIN" --build-info)" = ui
+
+              # --- Package 1: FreeBSD .pkg (binary + libs + .desktop + icons) ---
+              VERSION="${QUILL_RELEASE_VERSION:-0.1.0}"
+              SHORT_SHA=$(echo "$GITHUB_SHA" | cut -c1-7)
+              if [ -n "$UPSTREAM_REF" ]; then
+                ASSET="quill-${UPSTREAM_REF}-freebsd-amd64"
+              else
+                ASSET="quill-${VERSION}-${SHORT_SHA}-freebsd-amd64"
+              fi
+              mkdir -p release-assets
+
+              FFMPEG="vendor/ffmpeg/prefix"
+              STAGE="$WORK/pkgstage"
+              rm -rf "$STAGE"
+              # Quill resolves its dlopened libraries and the ffmpeg programs
+              # relative to the executable (exe_dir, exe_dir/lib), so the whole
+              # upstream bundle layout goes under /usr/local/libexec/quill with
+              # lib/ and the tools beside the binary; /usr/local/bin/quill is a
+              # tiny wrapper (a plain file, so the pkg manifest needs no
+              # symlink entries) that execs the real binary -- current_exe()
+              # then points at the libexec copy and every lookup finds home.
+              mkdir -p "$STAGE/usr/local/bin" "$STAGE/usr/local/libexec/quill/lib" \
+                "$STAGE/usr/local/share/applications" "$STAGE/usr/local/share/icons"
+              install -m 755 "$BIN" "$STAGE/usr/local/libexec/quill/quill"
+              {
+                echo '#!/bin/sh'
+                echo 'exec /usr/local/libexec/quill/quill "$@"'
+              } > "$STAGE/usr/local/bin/quill"
+              chmod 755 "$STAGE/usr/local/bin/quill"
+              install -m 755 "$(readlink -f native/prefix/lib/libtdjson.so)" "$STAGE/usr/local/libexec/quill/lib/libtdjson.so"
+              install -m 755 "$(readlink -f "$FFMPEG/lib/libquillvideo.so")" "$STAGE/usr/local/libexec/quill/lib/libquillvideo.so"
+              # POSIX sh (usesh: true): no brace expansion, spell the globs out
+              for lib in "$FFMPEG"/lib/libavcodec.so.* "$FFMPEG"/lib/libavformat.so.* \
+                         "$FFMPEG"/lib/libavutil.so.* "$FFMPEG"/lib/libavfilter.so.* \
+                         "$FFMPEG"/lib/libavdevice.so.* "$FFMPEG"/lib/libswscale.so.* \
+                         "$FFMPEG"/lib/libswresample.so.*; do
+                base="$(basename "$lib")"
+                install -m 755 "$(readlink -f "$lib")" "$STAGE/usr/local/libexec/quill/lib/$base"
+              done
+              install -m 755 "$FFMPEG/bin/ffmpeg" "$STAGE/usr/local/libexec/quill/ffmpeg"
+              install -m 755 "$FFMPEG/bin/ffprobe" "$STAGE/usr/local/libexec/quill/ffprobe"
+              install -m 644 assets/org.shinycake.quill.desktop \
+                "$STAGE/usr/local/share/applications/org.shinycake.quill.desktop"
+              for icon in assets/icons/hicolor/*/apps/quill.png; do
+                size="$(basename "$(dirname "$(dirname "$icon")")")"
+                idir="$STAGE/usr/local/share/icons/hicolor/$size/apps"
+                mkdir -p "$idir"
+                install -m 644 "$icon" "$idir/quill.png"
+              done
+              LICDIR="$STAGE/usr/local/share/licenses/quill-${VERSION}"
+              mkdir -p "$LICDIR"
+              install -m 644 LICENSE "$LICDIR/LICENSE"
+              install -m 644 THIRD_PARTY.md "$LICDIR/THIRD_PARTY.md"
+
+              # RPATHs: the app and the tools find lib/ next to them; the bundled
+              # libraries find each other beside themselves. OpenSSL/libc++ stay
+              # on the system paths (pkg runtime dep, see the manifest message).
+              patchelf --set-rpath '$ORIGIN/lib' "$STAGE/usr/local/libexec/quill/quill"
+              patchelf --set-rpath '$ORIGIN/lib' "$STAGE/usr/local/libexec/quill/ffmpeg"
+              patchelf --set-rpath '$ORIGIN/lib' "$STAGE/usr/local/libexec/quill/ffprobe"
+              for lib in "$STAGE"/usr/local/libexec/quill/lib/*.so*; do
+                patchelf --set-rpath '$ORIGIN' "$lib"
+              done
+
+              # +MANIFEST (UCL). File sums stay empty: pkg create computes
+              # checksums, sizes and flatsize from the staged tree itself.
+              MFF="$WORK/quill.ucl"
+              {
+                echo 'name: quill'
+                echo 'origin: misc/quill'
+                echo "version: \"${VERSION}\""
+                echo 'comment: "Unofficial Telegram desktop client built with GPUI and TDLib"'
+                echo 'maintainer: "freebsd-ci@users.noreply.github.com"'
+                echo 'www: "https://github.com/shinycake/quill"'
+                echo 'prefix: /usr/local'
+                echo 'abi: "*"'
+                echo 'arch: amd64'
+                echo 'categories: [ "misc", "net-im" ]'
+                echo 'licenses: [ "MIT" ]'
+                echo 'licenselogic: single'
+                echo 'desc: "Quill is an independent, unofficial Telegram desktop client built on GPUI and TDLib. This package was built by CI for FreeBSD; voice/video calls and mini apps are not included (no libquill_calls / WebKitGTK helper), in-process video playback is."'
+                echo 'message: "Installed: /usr/local/bin/quill plus .desktop entry and hicolor icons.\nRuntime deps to install first:\n  pkg install openssl alsa-lib pulseaudio dbus vulkan-loader wayland libxkbcommon libxcb libX11 fontconfig freetype2\nA Vulkan-capable GPU driver is needed for the UI."'
+                echo 'files: {'
+                ( cd "$STAGE" && find . -type f | sed 's|^\./||' | while IFS= read -r f; do
+                    echo "  \"/${f}\": \"\","
+                  done )
+                echo '}'
+              } > "$MFF"
+              echo "=== +MANIFEST (first 40 lines) ==="
+              head -40 "$MFF"
+
+              pkg create -M "$MFF" -r "$STAGE" -o "$WORK/release-assets" -f tzst
+              PKGFILE=$(find "$WORK/release-assets" -maxdepth 1 -name '*.pkg' | head -1)
+              if [ -z "$PKGFILE" ]; then
+                echo "ERROR: pkg create produced no .pkg" >&2
+                return 1
+              fi
+              mv "$PKGFILE" "$WORK/release-assets/${ASSET}.pkg"
+
+              # Smoke test in the VM itself: all runtime libs are present here,
+              # so a broken manifest/package surfaces right in the log.
+              echo "=== pkg add smoke test ==="
+              pkg add "$WORK/release-assets/${ASSET}.pkg"
+              pkg info -x quill
+              /usr/local/bin/quill --version
+              test "$(/usr/local/bin/quill --build-info)" = ui
+              test "$(/usr/local/libexec/quill/quill --build-info)" = ui
+              readelf -d /usr/local/libexec/quill/quill | grep -F 'RPATH.*$ORIGIN/lib' >/dev/null 2>&1 || \
+                readelf -d /usr/local/libexec/quill/quill | grep -F 'RUNPATH' || true
+              ldd /usr/local/libexec/quill/quill | head -12
+              ldd /usr/local/libexec/quill/ffmpeg | head -8
+              test -f /usr/local/share/applications/org.shinycake.quill.desktop
+              test -f /usr/local/share/icons/hicolor/256x256/apps/quill.png
+              pkg remove -y quill
+
+              # --- Package 2: relocatable bundle tar.gz (upstream layout) -------
+              # Same shape as upstream's quill-linux-<arch>-bundle.tar.gz, minus
+              # libquill_calls.so (calls need tgcalls, not built for FreeBSD here)
+              # and quill-webview (WebKitGTK mini-app helper, linux-only).
+              PKGDIR="dist/quill-freebsd-x86_64"
+              rm -rf dist "$PKGDIR"
+              mkdir -p "$PKGDIR/lib" "$PKGDIR/share/applications" "$PKGDIR/share/icons"
+              install -m 755 "$BIN" "$PKGDIR/quill"
+              install -m 755 "$(readlink -f native/prefix/lib/libtdjson.so)" "$PKGDIR/lib/libtdjson.so"
+              install -m 755 "$(readlink -f "$FFMPEG/lib/libquillvideo.so")" "$PKGDIR/lib/libquillvideo.so"
+              # POSIX sh (usesh: true): no brace expansion, spell the globs out
+              for lib in "$FFMPEG"/lib/libavcodec.so.* "$FFMPEG"/lib/libavformat.so.* \
+                         "$FFMPEG"/lib/libavutil.so.* "$FFMPEG"/lib/libavfilter.so.* \
+                         "$FFMPEG"/lib/libavdevice.so.* "$FFMPEG"/lib/libswscale.so.* \
+                         "$FFMPEG"/lib/libswresample.so.*; do
+                base="$(basename "$lib")"
+                install -m 755 "$(readlink -f "$lib")" "$PKGDIR/lib/$base"
+              done
+              install -m 755 "$FFMPEG/bin/ffmpeg" "$PKGDIR/ffmpeg"
+              install -m 755 "$FFMPEG/bin/ffprobe" "$PKGDIR/ffprobe"
+              patchelf --set-rpath '$ORIGIN/lib' "$PKGDIR/quill"
+              patchelf --set-rpath '$ORIGIN/lib' "$PKGDIR/ffmpeg"
+              patchelf --set-rpath '$ORIGIN/lib' "$PKGDIR/ffprobe"
+              for lib in "$PKGDIR"/lib/*.so*; do
+                patchelf --set-rpath '$ORIGIN' "$lib"
+              done
+              mkdir -p "$PKGDIR/licenses/ffmpeg"
+              install -m 644 "$FFMPEG"/share/quillvideo/* "$PKGDIR/licenses/ffmpeg/"
+              install -m 644 assets/org.shinycake.quill.desktop \
+                "$PKGDIR/share/applications/org.shinycake.quill.desktop"
+              for icon in assets/icons/hicolor/*/apps/quill.png; do
+                size="$(basename "$(dirname "$(dirname "$icon")")")"
+                idir="$PKGDIR/share/icons/hicolor/$size/apps"
+                mkdir -p "$idir"
+                install -m 644 "$icon" "$idir/quill.png"
+              done
+              install -m 755 scripts/linux-install.sh "$PKGDIR/install.sh"
+              install -m 644 scripts/linux-package-README.txt "$PKGDIR/README.txt"
+              install -m 644 LICENSE "$PKGDIR/LICENSE"
+              install -m 644 THIRD_PARTY.md "$PKGDIR/THIRD_PARTY.md"
+              tar -czf "release-assets/${ASSET}-bundle.tar.gz" -C dist quill-freebsd-x86_64
+              ( cd release-assets && sha256sum "${ASSET}-bundle.tar.gz" "${ASSET}.pkg" > SHA256SUMS.txt )
+              ls -lh release-assets
+              rm -rf "$CI/target/release/incremental" 2>/dev/null || true
+              du -sh "$CI" native/prefix vendor/ffmpeg/prefix
+            }
+            build_all
+            VM_RC=$?
+            if [ "$VM_RC" -ne 0 ]; then
+              echo "=== VM BUILD FAILED (exit $VM_RC) - workspace synced back, cache saves run below ==="
+              echo "$VM_RC" > "$WORK/.ci-failed"
+            else
+              rm -f "$WORK/.ci-failed"
+              echo "=== VM BUILD SUCCEEDED ==="
+            fi
+            exit 0
+      # Cache saves run for failed builds too: the VM run block always exits
+      # 0 (failure -> .ci-failed marker) so the workspace syncs back and these
+      # steps execute unconditionally; the check step then fails the job.
+      - name: Save cargo toolchain + registry cache
+        if: always()
+        continue-on-error: true
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            .ci-cache/rustup-home
+            .ci-cache/cargo-home
+          key: freebsd-cargo-toolchain-v1-${{ github.run_id }}
+
+      - name: Save cargo build target cache
+        if: always()
+        continue-on-error: true
+        uses: actions/cache/save@v4
+        with:
+          path: .ci-cache/target
+          key: freebsd-cargo-target-v1-${{ github.run_id }}
+
+      - name: Save TDLib build
+        if: always()
+        continue-on-error: true
+        uses: actions/cache/save@v4
+        with:
+          path: native/prefix
+          key: freebsd-tdlib-v1-${{ hashFiles('src/pins.rs', 'scripts/build-tdlib.sh') }}
+
+      - name: Save FFmpeg build
+        if: always()
+        continue-on-error: true
+        uses: actions/cache/save@v4
+        with:
+          path: vendor/ffmpeg/prefix
+          key: freebsd-ffmpeg-v1-${{ hashFiles('scripts/build-ffmpeg.sh', 'scripts/dav1d.sh') }}
+
+      - name: Fail the job if the VM build failed (caches are saved by then)
+        if: always()
+        run: |
+          if [ -f .ci-failed ]; then
+            echo "::error::FreeBSD VM build failed with exit code $(cat .ci-failed) - see the 'Build in FreeBSD 15.2 VM' log above. Caches were saved anyway."
+            exit 1
+          fi
+          if ! ls release-assets/* >/dev/null 2>&1; then
+            echo "::error::The VM step produced no release assets (VM infrastructure failure)."
+            exit 1
+          fi
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: freebsd-release-assets
+          path: release-assets/*
+          if-no-files-found: error
+
+      - name: Publish release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ inputs.tag || 'freebsd-nightly' }}
+          UPSTREAM_REF: ${{ inputs.upstream_ref }}
+        run: |
+          COMMON=$(cat <<'EOF'
+          **Install (pkg):**
+          `pkg add quill-*-freebsd-amd64.pkg`
+
+          The package ships `/usr/local/bin/quill` with the bundled TDLib and
+          FFmpeg libraries, a `.desktop` entry and hicolor icons. Runtime deps
+          must be installed separately — see the message `pkg add` prints
+          (`pkg install openssl alsa-lib pulseaudio dbus vulkan-loader wayland
+          libxkbcommon libxcb libX11 fontconfig freetype2`); a Vulkan-capable
+          GPU driver is needed for the UI. Voice/video calls and mini apps are
+          not included in this FreeBSD build.
+
+          **Install (tarball):**
+          `tar -xzf quill-*-bundle.tar.gz && ./quill-freebsd-x86_64/quill`
+          (or `./install.sh` inside — installs to `~/.local`; `lib/` beside the
+          executable holds tdjson, the FFmpeg libraries and libquillvideo)
+
+          Verify with `SHA256SUMS.txt`.
+          EOF
+          )
+          if [ -n "$UPSTREAM_REF" ]; then
+            NOTES="FreeBSD (amd64) build of upstream [$UPSTREAM_REF](https://github.com/shinycake/quill/releases/tag/$UPSTREAM_REF), built automatically by tag sync.
+
+          $COMMON"
+          else
+            NOTES="FreeBSD build (amd64). Rolling nightly — rebuilt on every push; this release always holds only the latest build.
+
+          $COMMON"
+          fi
+          # The nightly is rolling: wipe old assets first so the release holds
+          # exactly one build. Tag-synced releases are created fresh.
+          if [ "$TAG" = "freebsd-nightly" ] && gh release view "$TAG" >/dev/null 2>&1; then
+            gh release view "$TAG" --json assets -q '.assets[].name' | while IFS= read -r a; do
+              [ -n "$a" ] && gh release delete-asset "$TAG" "$a" -y || true
+            done
+          fi
+          gh release create "$TAG" --title "Quill FreeBSD ($TAG)" --notes "$NOTES" \
+            || gh release edit "$TAG" --title "Quill FreeBSD ($TAG)" --notes "$NOTES"
+          gh release upload "$TAG" release-assets/* --clobber
+
+      - name: Save failed-step logs into the repo (debug)
+        # Only for own-repo builds: with an upstream checkout, origin points at
+        # shinycake/quill and pushing debug logs there is impossible.
+        if: failure() && inputs.upstream_ref == ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          mkdir -p logs
+          JOB_IDS=$(gh api "repos/$GH_REPO/actions/runs/$GITHUB_RUN_ID/jobs" --jq '.jobs[] | select(.conclusion=="failure") | .id' || true)
+          for j in $JOB_IDS; do
+            gh api "repos/$GH_REPO/actions/jobs/$j/logs" > "logs/job-$j.log" 2>/dev/null || true
+          done
+          sleep 5
+          gh run view "$GITHUB_RUN_ID" --log-failed > logs/failed-steps.log 2>&1 || true
+          ls -lh logs
+          git config user.name "freebsd-ci-bot"
+          git config user.email "bot@users.noreply.github.com"
+          git add logs
+          git commit -m "ci: debug logs for run $GITHUB_RUN_ID [skip ci]"
+          git push

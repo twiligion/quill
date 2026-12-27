@@ -1,0 +1,54 @@
+# Auto-sync FreeBSD builds from upstream tags.
+#
+# Upstream (shinycake/quill) publishes release tags. This workflow runs hourly
+# on the default branch, compares them with the tags already built here
+# (freebsd-<tag>) and dispatches the "FreeBSD build" workflow for anything
+# missing.
+#
+# NOTE: scheduled workflows only fire from the default branch, so this file
+# must exist on main; the build workflow it dispatches lives on
+# freebsd-build (its source tree may differ from main).
+
+name: Upstream tag sync
+
+on:
+  schedule:
+    - cron: "17 * * * *" # hourly, off the usual minute-0 stampede
+  workflow_dispatch: {}
+
+permissions:
+  actions: write
+  contents: read
+
+concurrency:
+  group: upstream-sync
+  cancel-in-progress: false
+
+jobs:
+  sync:
+    name: Check upstream tags
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Dispatch builds for upstream tags not built yet
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          UPSTREAM=shinycake/quill
+          # Check the newest few tags so a sync outage doesn't leave holes;
+          # build the oldest missing one first.
+          gh api "repos/$UPSTREAM/tags?per_page=3" --jq '.[].name' | tac | \
+          while IFS= read -r TAG; do
+            MINE="freebsd-$TAG"
+            if gh api "repos/$GH_REPO/git/ref/tags/$MINE" >/dev/null 2>&1; then
+              echo "already built: $MINE"
+            else
+              echo "dispatching build for $TAG -> release $MINE"
+              gh api -X POST \
+                "repos/$GH_REPO/actions/workflows/freebsd.yml/dispatches" \
+                -f ref=freebsd-build \
+                -f "inputs[tag]=$MINE" \
+                -f "inputs[upstream_ref]=$TAG"
+            fi
+          done
