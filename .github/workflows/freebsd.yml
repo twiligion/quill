@@ -441,7 +441,7 @@ jobs:
               install -m 644 THIRD_PARTY.md "$PKGDIR/THIRD_PARTY.md"
               TMP_CPIO="$WORK/$ASSET-bundle.cpio"
               rm -f "$TMP_CPIO"
-              (cd dist && find "quill-freebsd-x86_64" -print0) | sort -z | cpio -o -0 -H crc --quiet > "$TMP_CPIO"
+              (cd dist && find "quill-freebsd-x86_64" -print0 | sort -z | cpio -o -0 -H odc --quiet) > "$TMP_CPIO"
               test -s "$TMP_CPIO"
               zstd -T0 -19 --rm -o "release-assets/${ASSET}-bundle.cpio.zst" "$TMP_CPIO"
               ( cd release-assets && sha256sum "${ASSET}-bundle.cpio.zst" "${ASSET}.pkg" > SHA256SUMS.txt )
